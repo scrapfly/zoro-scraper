@@ -1,6 +1,11 @@
 name: "Scrapfly Scrapers: synchronize Zoro"
 on:
   workflow_dispatch:
+    inputs:
+      upstream_run:
+        description: "Completed Scraper Tests run ID to publish. Leave blank for a preview."
+        type: string
+        required: false
   schedule:
     - cron: "24 13 * * *"
 permissions:
@@ -16,6 +21,7 @@ jobs:
     outputs:
       source: ${{ steps.check.outputs.source }}
       tree: ${{ steps.check.outputs.tree }}
+      run: ${{ steps.tests.outputs.run }}
     steps:
       - name: Read the destination at the triggering commit
         env:
@@ -23,27 +29,51 @@ jobs:
         run: |
           gh repo clone "$GITHUB_REPOSITORY" destination -- --branch main --single-branch
           test "$(git -C destination rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Select a completed test run on main
+        id: tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.upstream_run }}
+        run: |
+          set -euo pipefail
+          repo=scrapfly/scrapfly-scrapers
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            RUN_ID=$(gh api "repos/$repo/actions/workflows/test_scrapers.yaml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0].id')
+          elif [[ -z "$RUN_ID" ]]; then
+            exit 0
+          fi
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          sha=$(gh api "repos/$repo/actions/runs/$RUN_ID" | jq -er --arg repo "$repo" '
+            select(.head_repository.full_name == $repo and .head_branch == "main" and
+              .path == ".github/workflows/test_scrapers.yaml" and .status == "completed" and
+              (.event == "push" or .event == "schedule" or .event == "workflow_dispatch")) | .head_sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "run=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Check the split, example and Python parameters
         id: check
+        env:
+          TESTED: ${{ steps.tests.outputs.sha }}
         working-directory: destination
         run: |
           git clone --single-branch --branch main https://github.com/scrapfly/scrapfly-scrapers.git "$RUNNER_TEMP/collection"
-          bash .github/sync.sh "$RUNNER_TEMP/collection"
+          bash .github/sync.sh "$RUNNER_TEMP/collection" "$TESTED"
           python3 -m unittest -v test_preview
           python3 -c 'import tomllib, pathlib; tomllib.loads(pathlib.Path("pyproject.toml").read_text())'
           if ! git diff --cached --quiet; then
-            echo "source=$(git -C "$RUNNER_TEMP/collection" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "source=$TESTED" >> "$GITHUB_OUTPUT"
             echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
           fi
   publish:
     needs: preview
-    if: github.repository == 'scrapfly/zoro-scraper' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && vars.SCRAPFLY_AUTO_SYNC == github.repository_id && needs.preview.outputs.source != ''
+    if: github.repository == 'scrapfly/zoro-scraper' && github.ref == 'refs/heads/main' && needs.preview.outputs.run != '' && vars.SCRAPFLY_AUTO_SYNC == github.repository_id && needs.preview.outputs.source != ''
     permissions:
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       SOURCE: ${{ needs.preview.outputs.source }}
+      RUN_ID: ${{ needs.preview.outputs.run }}
       TREE: ${{ needs.preview.outputs.tree }}
     steps:
       - name: Require all upstream tests at the selected revision
@@ -52,20 +82,15 @@ jobs:
         run: |
           set -euo pipefail
           repo=scrapfly/scrapfly-scrapers
-          run=$(gh api "repos/$repo/actions/workflows/test_scrapers.yaml/runs?event=schedule&status=completed&head_sha=$SOURCE&per_page=1" --jq '.workflow_runs[0].id')
-          [[ "$run" =~ ^[0-9]+$ ]]
-          gh api --paginate "repos/$repo/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.conclusion=="success") | .name' > "$RUNNER_TEMP/passed"
-          for test in test_product_scraping test_search_scraping; do
-            grep -Fx "test (zoro-scraper, ${test})" "$RUNNER_TEMP/passed"
-          done
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api --paginate "repos/$repo/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion=="success") | .name' > "$RUNNER_TEMP/passed"
           gh repo clone "$GITHUB_REPOSITORY" destination -- --branch main --single-branch
           test "$(git -C destination rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Reproduce the tested tree without running the scraper
         working-directory: destination
         run: |
           git clone --single-branch --branch main https://github.com/scrapfly/scrapfly-scrapers.git "$RUNNER_TEMP/collection"
-          test "$(git -C "$RUNNER_TEMP/collection" rev-parse HEAD)" = "$SOURCE"
-          bash .github/sync.sh "$RUNNER_TEMP/collection"
+          bash .github/sync.sh "$RUNNER_TEMP/collection" "$SOURCE" "$RUNNER_TEMP/passed"
           test "$(git write-tree)" = "$TREE"
       - name: Push the tested update to main
         working-directory: destination
