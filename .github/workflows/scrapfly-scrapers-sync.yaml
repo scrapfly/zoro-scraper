@@ -1,0 +1,83 @@
+name: "Scrapfly Scrapers: synchronize Zoro"
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "24 13 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: zoro-scraper-export
+  cancel-in-progress: false
+jobs:
+  preview:
+    if: github.repository == 'scrapfly/zoro-scraper' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.SCRAPFLY_AUTO_SYNC == github.repository_id)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      source: ${{ steps.check.outputs.source }}
+      tree: ${{ steps.check.outputs.tree }}
+    steps:
+      - name: Read the destination at the reviewed revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh repo clone "$GITHUB_REPOSITORY" destination -- --branch main --single-branch
+          test "$(git -C destination rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check the split, example and Python parameters
+        id: check
+        working-directory: destination
+        run: |
+          git clone --single-branch --branch main https://github.com/scrapfly/scrapfly-scrapers.git "$RUNNER_TEMP/collection"
+          bash .github/sync.sh "$RUNNER_TEMP/collection"
+          python3 -m unittest -v test_preview
+          python3 -c 'import tomllib, pathlib; tomllib.loads(pathlib.Path("pyproject.toml").read_text())'
+          if ! git diff --cached --quiet; then
+            echo "source=$(git -C "$RUNNER_TEMP/collection" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          fi
+  publish:
+    needs: preview
+    if: github.repository == 'scrapfly/zoro-scraper' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && vars.SCRAPFLY_AUTO_SYNC == github.repository_id && needs.preview.outputs.source != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE: ${{ needs.preview.outputs.source }}
+      TREE: ${{ needs.preview.outputs.tree }}
+    steps:
+      - name: Require all upstream tests at the selected revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=scrapfly/scrapfly-scrapers
+          run=$(gh api "repos/$repo/actions/workflows/test_scrapers.yaml/runs?event=schedule&status=completed&head_sha=$SOURCE&per_page=1" --jq '.workflow_runs[0].id')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh api --paginate "repos/$repo/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.conclusion=="success") | .name' > "$RUNNER_TEMP/passed"
+          for test in test_product_scraping test_search_scraping; do
+            grep -Fx "test (zoro-scraper, ${test})" "$RUNNER_TEMP/passed"
+          done
+          gh repo clone "$GITHUB_REPOSITORY" destination -- --branch main --single-branch
+          test "$(git -C destination rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Reproduce the reviewed tree without running the scraper
+        working-directory: destination
+        run: |
+          git clone --single-branch --branch main https://github.com/scrapfly/scrapfly-scrapers.git "$RUNNER_TEMP/collection"
+          test "$(git -C "$RUNNER_TEMP/collection" rev-parse HEAD)" = "$SOURCE"
+          bash .github/sync.sh "$RUNNER_TEMP/collection"
+          test "$(git write-tree)" = "$TREE"
+      - name: Push a new review branch
+        working-directory: destination
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: Scrapfly Dev
+          GIT_AUTHOR_EMAIL: dev@scrapfly.io
+          GIT_COMMITTER_NAME: Scrapfly Dev
+          GIT_COMMITTER_EMAIL: dev@scrapfly.io
+        run: |
+          test "$(gh api repos/scrapfly/zoro-scraper/commits/main --jq .sha)" = "$GITHUB_SHA"
+          if gh api "repos/scrapfly/zoro-scraper/git/ref/heads/sync/$SOURCE" --silent 2>/dev/null; then exit 0; fi
+          git commit -m "Update scraper"
+          gh auth setup-git
+          git push https://github.com/scrapfly/zoro-scraper.git "HEAD:refs/heads/sync/$SOURCE"
